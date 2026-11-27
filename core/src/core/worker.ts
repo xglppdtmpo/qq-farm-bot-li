@@ -5,11 +5,11 @@ export {};
 const { parentPort, workerData } = require('node:worker_threads');
 
 const { CONFIG, updateRuntimeConfig } = require('../config/config');
-const { getLevelExpProgress, loadConfigs } = require('../config/gameConfig');
+const { getLevelExpProgress, loadConfigs, getItemImageById, getAllPlants, getAllItems, getSeedImageBySeedId } = require('../config/gameConfig');
 const { getAutomation, getPreferredSeed, getConfigSnapshot, applyConfigSnapshot } = require('../models/store');
 const { checkAndClaimEmails, configureEmailClaim, getEmailDailyState } = require('../services/email');
 const { checkFarm, startFarmCheckLoop, stopFarmCheckLoop, refreshFarmCheckLoop, getLandsDetail, getAvailableSeeds, purchaseSeed, runFarmOperation, runFertilizerByConfig, fertilizeOwnLand } = require('../services/farm');
-const { checkFriends, startFriendCheckLoop, stopFriendCheckLoop, refreshFriendCheckLoop, getFriendsList, getFriendsListCacheOnly, getFriendLandsDetail, doFriendOperation, deleteFriend } = require('../services/friend');
+const { checkFriends, startFriendCheckLoop, stopFriendCheckLoop, refreshFriendCheckLoop, getFriendsList, getFriendsListCacheOnly, isFriendsListPartial, getFriendLandsDetail, doFriendOperation, deleteFriend } = require('../services/friend');
 const { getInteractRecords } = require('../services/interact');
 const { processInviteCodes } = require('../services/invite');
 const { autoBuyFertilizer, checkAndBuyFertilizerBoth, buyFreeGifts, getFreeGiftDailyState } = require('../services/mall');
@@ -23,6 +23,7 @@ const { checkDailyShareStatus, getShareDailyState } = require('../services/share
 const { refreshActivityWindows } = require('../services/activity-windows');
 const { createSolarCalendarAutomation, isSolarCalendarAutomationEnabled, SOLAR_CALENDAR_CHECK_INTERVAL_MS } = require('../services/solar-calendar-auto');
 const { startMugeTimer } = require('../services/muge-auto');
+const { startYishuTimer } = require('../services/yishuhuanfu-auto');
 const { resetSessionGains, recordOperation, initStatsWithPersistence, saveStats } = require('../services/stats');
 const { initStatusBar, setStatusPlatform, statusData } = require('../services/status');
 const { setRecordGoldExpHook } = require('../services/status');
@@ -36,7 +37,7 @@ const {
 } = require('../services/warehouse');
 const { checkAndClaimDogSkillGifts } = require('../services/dog-skill-gifts');
 const { isGatewayHealthyForBusiness, isGatewayIdleForLowPriority, nextBusinessBackoffMs } = require('../utils/low-priority-gate');
-const { connect, cleanup, getWs, getUserState, networkEvents, getGatewayLoad } = require('../utils/network');
+const { connect, cleanup, configureHostedSession, activateHostedSession, detachHostedSession, getWs, getUserState, networkEvents, getGatewayLoad } = require('../utils/network');
 const { loadProto } = require('../utils/proto');
 const { runWithRequestClass } = require('../utils/request-context');
 const { setLogHook, log, logWarn, toNum, getSystemDateKey, formatSystemDateTime24 } = require('../utils/utils');
@@ -62,7 +63,7 @@ if (parentPort && workerData && workerData.accountId && !process.env.FARM_ACCOUN
 
 function sendToMaster(payload: Record<string, any>): void {
     if (process.send) {
-        process.send(payload);
+        if (process.connected) process.send(payload);
         return;
     }
     if (parentPort) {
@@ -89,6 +90,79 @@ function exitWorker(code: number = 0): void {
     process.exit(code);
 }
 
+// 名字 -> 游戏物品图路径 的查表（懒加载，只在首次用到时构建）
+let nameIconMap: Map<string, string> | null = null;
+function buildNameIconMap(): Map<string, string> {
+    if (nameIconMap) return nameIconMap;
+    const map = new Map<string, string>();
+    try {
+        for (const p of getAllPlants() as any[]) {
+            const seedId = toNum(p?.seed_id || 0);
+            const image = seedId > 0 ? getSeedImageBySeedId(seedId) : '';
+            const name = String(p?.name || '').trim();
+            if (name && image && !map.has(name)) map.set(name, image);
+        }
+    } catch {}
+    try {
+        for (const item of getAllItems() as any[]) {
+            const image = getItemImageById(toNum(item?.id || 0));
+            const name = String(item?.name || '').trim();
+            if (name && image && !map.has(name)) map.set(name, image);
+        }
+    } catch {}
+    nameIconMap = map;
+    return map;
+}
+
+// 根据名字/物品ID解析事件图标路径
+function resolveEventIconPath(meta: any): string {
+    // 1) 有 itemId 直接查
+    const itemId = toNum(meta.itemId || 0);
+    if (itemId) {
+        try {
+            const p = getItemImageById(itemId);
+            if (p) return p;
+        } catch {}
+    }
+    // 2) 按名字查表（收获作物/出售等只有名字的事件）
+    const name = String(meta.itemName || meta.plantName || meta.name || '').trim();
+    if (name) {
+        const p = buildNameIconMap().get(name);
+        if (p) return p;
+    }
+    return '';
+}
+
+// 为 QQ 机器人推送补充真实资源：好友头像 + 事件图标（游戏物品图）
+function enrichPushMeta(meta: any): any {
+    if (!meta || typeof meta !== 'object') return meta;
+    const event = String(meta.event || '');
+    // 只对推送关注的事件做额外查表，避免给所有日志增加开销
+    const pushEvents = ['sell_success', 'sell_done', '照顾好友', '领取任务', 'ranch_task_claim',
+        'ranch_steal', 'ranch_cleanFriend', '收获作物', '施肥后收获作物', '神秘商人自动购买'];
+    if (!pushEvents.includes(event)) return meta;
+    const enriched = { ...meta };
+
+    // 好友头像：优先按 friendGid，其次按 friendName 从缓存匹配
+    const gid = toNum(meta.friendGid || 0);
+    const friendName = String(meta.friendName || meta.nickname || '').trim();
+    if (gid || friendName) {
+        try {
+            const cached = getFriendsListCacheOnly();
+            const match = (gid && cached.find((f: any) => toNum(f.gid) === gid))
+                || (friendName && cached.find((f: any) => String(f.name || '') === friendName));
+            if (match && match.avatarUrl) {
+                enriched.avatarUrl = String(match.avatarUrl).trim();
+            }
+        } catch {}
+    }
+
+    // 事件图标：优先 itemId，其次按名字查表（收获作物/出售等）
+    const iconPath = resolveEventIconPath(enriched);
+    if (iconPath) enriched.iconPath = iconPath;
+    return enriched;
+}
+
 // 捕获日志发送给主进程
 setLogHook((tag: string, msg: string, isWarn: boolean, meta: any) => {
     sendToMaster({
@@ -98,7 +172,7 @@ setLogHook((tag: string, msg: string, isWarn: boolean, meta: any) => {
             tag,
             msg,
             isWarn,
-            meta: meta || {},
+            meta: enrichPushMeta(meta || {}),
         }
     });
 });
@@ -506,16 +580,21 @@ async function runStartupSequence(canContinue: () => boolean = () => loginReady)
 
         if (!loginReady || !canContinue()) return;
         // 登录串行部分跑完，才挂上主循环和后续周期性定时器，避免启动期任务叠跑。
-        startFarmCheckLoop({ externalScheduler: true });
-        startFriendCheckLoop({ externalScheduler: true });
-        startUnifiedScheduler();
-        startDailyRoutineTimer(false);
-        startMysteryShopTimer();
-        startSolarCalendarTimer();
-        startMugeTimer(workerScheduler, () => loginReady);
+        startBusinessLoops();
     } catch (e: any) {
         log('系统', `登录启动序列执行失败: ${e.message}`, { module: 'system', event: '启动序列', result: 'error' });
     }
+}
+
+function startBusinessLoops(): void {
+    startFarmCheckLoop({ externalScheduler: true });
+    startFriendCheckLoop({ externalScheduler: true });
+    startUnifiedScheduler();
+    startDailyRoutineTimer(false);
+    startMysteryShopTimer();
+    startSolarCalendarTimer();
+    startMugeTimer(workerScheduler, () => loginReady);
+    startYishuTimer(workerScheduler, () => loginReady);
 }
 
 function runMysteryShopTick(): Promise<void> {
@@ -526,8 +605,8 @@ function runMysteryShopTick(): Promise<void> {
     } = require('../services/mystery-shop-auto');
     if (!isMysteryShopWatchEnabled(getAutomation())) return Promise.resolve();
     return checkMysteryShopTick().then((result: any) => {
-        if (result?.push?.title && result?.push?.content) {
-            sendToMaster({ type: 'push_notify', title: result.push.title, content: result.push.content });
+        if (result.notifications?.length) {
+            sendToMaster({ type: 'push_notify', candidates: result.notifications });
         }
     });
 }
@@ -659,6 +738,7 @@ function applyRuntimeConfig(snapshot: any, syncNow: boolean = false): number {
             startMysteryShopTimer();
             startSolarCalendarTimer();
             startMugeTimer(workerScheduler, () => loginReady);
+            startYishuTimer(workerScheduler, () => loginReady);
         }
     }
 
@@ -671,8 +751,8 @@ onMasterMessage(async (msg: any) => {
     try {
         if (msg.type === 'start') {
             await startBot(msg.config);
-        } else if (msg.type === 'stop') {
-            await stopBot();
+        } else if (msg.type === 'stop' || msg.type === 'detach') {
+            await stopBot(msg.type === 'detach');
         } else if (msg.type === 'api_call') {
             handleApiCall(msg);
         } else if (msg.type === 'config_sync') {
@@ -837,7 +917,15 @@ async function startBot(config: any): Promise<void> {
         const latest = getUserState();
         const accountId = process.env.FARM_ACCOUNT_ID || '';
         initStatsWithPersistence(accountId, Number(latest.gold || 0), Number(latest.exp || 0), Number(latest.coupon || 0));
+        if (!canContinueLogin()) return;
+        if (config.sessionId) {
+            startBusinessLoops();
+            syncStatus();
+            await activateHostedSession();
+            return;
+        }
         resetSessionGains();
+        await activateHostedSession();
 
         // 登录成功后启动各模块
         await runExclusiveAutomationTask('invite_codes', processInviteCodes);
@@ -853,6 +941,7 @@ async function startBot(config: any): Promise<void> {
         await runExclusiveAutomationTask('startup_sequence', () => runStartupSequence(canContinueLogin));
     };
 
+    configureHostedSession(config);
     connect(code, onLoginSuccess);
 
     // 启动定时状态同步
@@ -887,7 +976,7 @@ function detachRuntimeListeners(): void {
     }
 }
 
-function quiesceBot(reason: string): void {
+function quiesceBot(reason: string, detach = false): void | Promise<void> {
     shutdownStarted = true;
     runtimeGeneration += 1;
     isRunning = false;
@@ -899,14 +988,19 @@ function quiesceBot(reason: string): void {
     cleanupTaskSystem();
     workerScheduler.clearAll();
     detachRuntimeListeners();
-    cleanup(reason);
+    const done = detach ? detachHostedSession() : cleanup(reason);
     syncStatus(true);
+    return done;
 }
 
-async function stopBot(): Promise<void> {
+if (process.send) process.once('disconnect', () => { void stopBot(true); });
+
+async function stopBot(detach = false): Promise<void> {
     if (!shutdownStarted) {
         saveStats();
-        quiesceBot('主动停止');
+        try { await quiesceBot(detach ? '后端更新' : '主动停止', detach); }
+        finally { exitWorker(0); }
+        return;
     }
     exitWorker(0);
 }
@@ -921,7 +1015,7 @@ function handleTerminalDisconnect(payload: any): void {
         source, disconnectCode: code, reason, phase, diagnostics: payload?.diagnostics || null,
     });
     saveStats();
-    quiesceBot(`连接断开: ${source}`);
+    void Promise.resolve(quiesceBot(`连接断开: ${source}`, true)).catch((err: Error) => logWarn('连接', err.message));
     sendToMaster({
         type: 'account_disconnected',
         source,
@@ -942,7 +1036,7 @@ function onKickout(payload: any): void {
     const diagnostics = payload?.diagnostics || null;
     log('系统', `检测到踢下线，准备自动停止账号。原因: ${reason} (${reasonCode})`, { reasonCode, diagnostics });
     saveStats();
-    quiesceBot(`踢下线: ${reason}`);
+    void Promise.resolve(quiesceBot(`踢下线: ${reason}`)).catch((err: Error) => logWarn('连接', err.message));
     sendToMaster({ type: 'account_kicked', reason, reasonCode, diagnostics });
     setTimeout(exitWorker, 300, 0);
 }
@@ -1003,9 +1097,11 @@ async function handleApiCall(msg: any): Promise<void> {
                     break;
                 case 'getFriends':
                     result = await getFriendsList(args[0] === true, 'normal', args[1] === true);
+                    if (args[2]) result = { data: result, partial: isFriendsListPartial() };
                     break;
                 case 'getFriendsCache':
                     result = getFriendsListCacheOnly();
+                    if (args[0]) result = { data: result, partial: isFriendsListPartial() };
                     break;
                 case 'clearFriendsCache':
                     require('../services/friend').clearFriendsListCache();
@@ -1231,6 +1327,39 @@ async function handleApiCall(msg: any): Promise<void> {
                     break;
                 case 'claimQixiBridgeRewards':
                     result = await require('../services/activity-center').claimQixiBridgeRewards();
+                    break;
+                case 'getCurrentYishuHuanfuActivity':
+                    result = await require('../services/activity-center').getCurrentYishuHuanfuActivity();
+                    break;
+                case 'queryYishuHuanfuCatalog':
+                    result = await require('../services/activity-center').queryYishuHuanfuCatalog();
+                    break;
+                case 'queryYishuHuanfuRecords':
+                    result = await require('../services/activity-center').queryYishuHuanfuRecords();
+                    break;
+                case 'claimYishuHuanfuCommission':
+                    result = await require('../services/activity-center').claimYishuHuanfuCommission();
+                    break;
+                case 'claimYishuHuanfuSeeds':
+                    result = await require('../services/activity-center').claimYishuHuanfuSeeds();
+                    break;
+                case 'sellYishuHuanfuSweetPotato':
+                    result = await require('../services/activity-center').sellYishuHuanfuSweetPotato(args[0], args[1]);
+                    break;
+                case 'queryYishuHuanfuShop':
+                    result = await require('../services/activity-center').queryYishuHuanfuShop(args[0]);
+                    break;
+                case 'scanYishuHuanfuFriendShops':
+                    result = await require('../services/activity-center').scanYishuHuanfuFriendShops(args[0]);
+                    break;
+                case 'exchangeYishuHuanfuGoods':
+                    result = await require('../services/activity-center').exchangeYishuHuanfuGoods(args[0], args[1]);
+                    break;
+                case 'refreshYishuHuanfuQuote':
+                    result = await require('../services/activity-center').refreshYishuHuanfuQuote();
+                    break;
+                case 'shareYishuHuanfuShop':
+                    result = await require('../services/activity-center').shareYishuHuanfuShop();
                     break;
                 case 'giftQixiSachet':
                     result = await require('../services/activity-center').giftQixiSachet(args[0], args[1]);

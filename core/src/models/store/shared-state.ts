@@ -1,4 +1,7 @@
-import type { AccountConfig, AutomationConfig, BagSeedFallbackStrategy, FertilizerLandType, FertilizerMode, GlobalConfig, IntervalConfig, LoginSettings, OfflineReminder, PlantingStrategy, QuietHoursConfig } from '../../types/config';
+import type { AccountConfig, AutomationConfig, BagSeedFallbackStrategy, FertilizerLandType, FertilizerMode, GlobalConfig, IntervalConfig, LoginSettings, OfflineReminder, PlantingStrategy, QqBotPushConfig, QuietHoursConfig } from '../../types/config';
+import { normalizeNotificationTypes } from '../../config/notification-types';
+import { PUSHOO_CHANNELS } from '../../config/push-channels';
+import { defaultQqBotPushConfig } from '../../config/qq-bot-push';
 export {};
 
 const { DEFAULT_TIME_ZONE, normalizeTimeZone, resolveClientVersion } = require('../../config/config');
@@ -15,13 +18,6 @@ const KNOWN_FRIEND_GIDS_DIR: string = getDataFile('known_friend_gids');
 
 const ALLOWED_PLANTING_STRATEGIES: PlantingStrategy[] = ['preferred', 'level', 'max_exp', 'max_fert_exp', 'max_profit', 'max_fert_profit', 'bag_priority'];
 const ALLOWED_BAG_SEED_FALLBACK_STRATEGIES: BagSeedFallbackStrategy[] = ALLOWED_PLANTING_STRATEGIES.filter((s): s is BagSeedFallbackStrategy => s !== 'bag_priority');
-const PUSHOO_CHANNELS: Set<string> = new Set([
-    'webhook', 'qmsg', 'serverchan', 'pushplus', 'pushplushxtrip',
-    'dingtalk', 'wecom', 'bark', 'gocqhttp', 'onebot', 'atri',
-    'pushdeer', 'igot', 'telegram', 'feishu', 'ifttt', 'wecombot',
-    'discord', 'wxpusher', 'meow',
-]);
-
 const DEFAULT_FERTILIZER_LAND_TYPES: FertilizerLandType[] = ['purple-gold', 'gold', 'black', 'red', 'normal'];
 const FERTILIZER_MODES = new Set<FertilizerMode>(['both', 'normal', 'organic', 'smart', 'none', 'normal_ripen', 'organic_ripen']);
 const ALL_FERTILIZER_LAND_TYPES: FertilizerLandType[] = ['blue-crystal', ...DEFAULT_FERTILIZER_LAND_TYPES];
@@ -33,6 +29,8 @@ let systemConfigMigrated: boolean = false;
 let accountFallbackConfig: AccountConfig;
 
 const DEFAULT_OFFLINE_REMINDER: OfflineReminder = {
+    notificationTypes: normalizeNotificationTypes(),
+    channels: [],
     channel: 'webhook',
     endpoint: '',
     token: '',
@@ -50,6 +48,8 @@ const DEFAULT_LOGIN_SETTINGS: LoginSettings = {
     napCatEndpoint: '',
     napCatSignature: '',
 };
+
+const DEFAULT_QQ_BOT_PUSH: QqBotPushConfig = defaultQqBotPushConfig();
 
 const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
     automation: {
@@ -88,6 +88,19 @@ const DEFAULT_ACCOUNT_CONFIG: AccountConfig = {
         solar_calendar_answer_quiz: true,
         muge_claim_rewards: true,
         muge_finish_survey: true,
+        // 默认只做「领种子 + 分享」这两件零风险的事；自动卖薯要动别人的铺子额度，
+        // 默认也开，但好友都收满时默认兜底卖给自己，避免一批蜜薯烂在背包里。
+        yishu_claim_seed: true,
+        yishu_share: true,
+        yishu_auto_sell: true,
+        yishu_claim_commission: true,
+        yishu_sell_fallback_own: true,
+        yishu_scan_friend_limit: 50,
+        // 默认两小时比价一次：cmd 92 逐个查铺子比较重，间隔拉长可以少打网关。
+        yishu_scan_interval_minutes: 120,
+        yishu_sell_min_count: 1,
+        // 默认 14:00 开始卖：这个点好友大多已分享、暴击加成齐全，报价更高；空串 = 不限时段（用户可显式选）。
+        yishu_sell_after_time: '14:00',
     },
     plantingStrategy: 'max_exp',
     preferredSeedId: 0,
@@ -362,6 +375,23 @@ function normalizeFertilizerMode(value: unknown, fallback: FertilizerMode): Fert
 }
 
 /**
+ * 卖薯开始时间 "HH:MM"。空串 / 非法值一律当「不限时段」，避免把界面输错的东西
+ * 变成「永远不卖」——闸门只推迟卖薯，绝不该让它彻底停下。
+ */
+function normalizeSellAfterTime(value: unknown): string {
+    const raw = String(value ?? '').trim();
+    if (!raw) return '';
+    const match = /^(\d{1,2})\s*[:：]\s*(\d{1,2})$/.exec(raw);
+    if (!match) return '';
+    const hour = Number(match[1]);
+    const minute = Number(match[2]);
+    if (!Number.isFinite(hour) || !Number.isFinite(minute)) return '';
+    const clampedHour = Math.max(0, Math.min(23, hour));
+    const clampedMinute = Math.max(0, Math.min(59, minute));
+    return `${String(clampedHour).padStart(2, '0')}:${String(clampedMinute).padStart(2, '0')}`;
+}
+
+/**
  * 单个 automation 键的归一。两处写入路径（`normalizeAccountConfig` 读账号存档、
  * `applyConfigSnapshot` 保存设置页）必须共用这一份，否则选法配置会被另一处 `!!v` 布尔化：
  * 2026-10-19 的 bug 就是雇佣班次/特长在保存时被折成 true，再读回来落回默认档。
@@ -379,6 +409,20 @@ function normalizeAutomationValue(key: string, value: unknown, current: any): an
     }
     if (key === 'fertilizer_smart_seconds') {
         return Math.max(30, Math.min(3600, Number(value) || 300));
+    }
+    // 以薯换福的数值项：默认值是数字，这里必须显式夹取，否则会被下面的 `!!value` 折成 true。
+    if (key === 'yishu_scan_friend_limit') {
+        return Math.max(1, Math.min(200, Number.parseInt(String(value), 10) || 50));
+    }
+    if (key === 'yishu_scan_interval_minutes') {
+        return Math.max(5, Math.min(720, Number.parseInt(String(value), 10) || 120));
+    }
+    if (key === 'yishu_sell_min_count') {
+        return Math.max(1, Math.min(10000, Number.parseInt(String(value), 10) || 1));
+    }
+    // "HH:MM" 是字符串项，不夹取就会被折成 true，卖薯闸门直接失效。
+    if (key === 'yishu_sell_after_time') {
+        return normalizeSellAfterTime(value);
     }
     return !!value;
 }
@@ -553,6 +597,7 @@ const globalConfig: GlobalConfig = {
     },
     loginSettings: { ...DEFAULT_LOGIN_SETTINGS },
     offlineReminder: { ...DEFAULT_OFFLINE_REMINDER },
+    qqBotPush: { ...DEFAULT_QQ_BOT_PUSH, eventKeys: [...DEFAULT_QQ_BOT_PUSH.eventKeys] },
     systemConfig: null,
     announcement: { content: '', showOnce: true, updatedAt: 0, updatedBy: '' },
     announcementReads: {},
@@ -586,9 +631,12 @@ function loadGlobalConfig(): void {
             const theme = String(globalConfig.ui.theme || '').toLowerCase();
             globalConfig.ui.theme = theme === 'light' ? 'light' : 'dark';
 
-            // offlineReminder normalization done in global-config
+            // offlineReminder / qqBotPush normalization done in global-config
             if (data.offlineReminder && typeof data.offlineReminder === 'object') {
                 globalConfig.offlineReminder = data.offlineReminder;
+            }
+            if (data.qqBotPush && typeof data.qqBotPush === 'object') {
+                globalConfig.qqBotPush = data.qqBotPush;
             }
 
             if (data.loginSettings && typeof data.loginSettings === 'object') {
@@ -689,6 +737,7 @@ module.exports = {
     DEFAULT_KNOWN_FRIEND_GID_SYNC_COOLDOWN_SEC,
     DEFAULT_FRIENDS_LIST_CACHE_TTL_SEC,
     DEFAULT_OFFLINE_REMINDER,
+    DEFAULT_QQ_BOT_PUSH,
     DEFAULT_LOGIN_SETTINGS,
     DEFAULT_ACCOUNT_CONFIG,
     ALLOWED_AUTOMATION_KEYS,

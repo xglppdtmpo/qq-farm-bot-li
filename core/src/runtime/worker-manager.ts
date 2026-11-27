@@ -1,6 +1,11 @@
 export {};
 const { createScheduler } = require('../services/scheduler');
 
+const { BackendChildTracker } = require('@qq-farm-bot/session-contract');
+const { accountSessionKey, findAccountSession, listHostedSessions, stopHostedAccount } = require('../session/ipc');
+const { getRuntimePaths } = require('../config/runtime-paths');
+const path = require('node:path');
+
 const DEFAULT_API_CALL_TIMEOUT_MS = 10000;
 // 掉线后先用原 Code 把账号进程重启一次，试不动才发下线提醒交人工。
 const DEFAULT_CODE_RETRY_DELAY_MS = 3000;
@@ -41,6 +46,8 @@ interface WorkerManagerOptions {
     // 掉线自动重试的节拍，默认取上面的常量（单测里会压到毫秒级）。
     codeRetryDelayMs?: number;
     codeRetryMinIntervalMs?: number;
+    /** 账号掉线（断开 / 被踢下线）时回调，供账号保活安排自动重登。 */
+    onAccountOffline?: (accountId: string, accountName: string, reason: string) => void;
 }
 
 function createWorkerManager(options: WorkerManagerOptions) {
@@ -66,7 +73,17 @@ function createWorkerManager(options: WorkerManagerOptions) {
         onWorkerLog,
         codeRetryDelayMs = DEFAULT_CODE_RETRY_DELAY_MS,
         codeRetryMinIntervalMs = DEFAULT_CODE_RETRY_MIN_INTERVAL_MS,
+        onAccountOffline,
     } = options;
+
+    function notifyOffline(accountId: string, accountName: string, reason: string): void {
+        if (typeof onAccountOffline !== 'function') return;
+        try {
+            onAccountOffline(accountId, accountName, reason);
+        } catch {
+            // 保活回调失败不能影响账号停止流程
+        }
+    }
     const managerScheduler = createScheduler('worker_manager');
     const useThreadRuntime = runtimeMode === 'thread' && !(processRef as any).pkg && typeof WorkerThread === 'function';
     // 每个账号记一次「用哪个 Code 试过重启、什么时候试的」。这里必须放在 manager 而不是 worker 上：
@@ -90,6 +107,10 @@ function createWorkerManager(options: WorkerManagerOptions) {
         if (rec && rec.code === code && Date.now() - rec.at < codeRetryMinIntervalMs) return false;
         return true;
     }
+
+    const managed = Boolean(processRef.env.FARM_SESSION_SOCKET);
+    const tracker = managed && !useThreadRuntime ? new BackendChildTracker(path.join(getRuntimePaths().runtimeDir, 'backend-children.json')) : null;
+    let shuttingDown = false;
 
     function createThreadWorker(account: any): any {
         const workerOptions: any = {
@@ -131,7 +152,8 @@ function createWorkerManager(options: WorkerManagerOptions) {
         return createForkWorker(account);
     }
 
-    function startWorker(account: any): boolean {
+    function startWorker(account: any, sessionId?: string): boolean {
+        if (shuttingDown) return false;
         if (!account || !account.id) return false;
         if (workers[account.id]) return false;
 
@@ -140,6 +162,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
         let child: any = null;
         try {
             child = createWorkerProcess(account);
+            tracker?.register(child.pid, 'account', String(account.id));
         } catch (err: any) {
             const reason = err && err.message ? err.message : String(err || 'unknown error');
             log('错误', `账号 ${account.name} 启动失败: ${reason}`, { accountId: String(account.id), accountName: account.name });
@@ -149,6 +172,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
 
         workers[account.id] = {
             process: child,
+            accountKey: accountSessionKey(account),
             status: null,
             logs: [],
             requests: new Map(),
@@ -170,7 +194,8 @@ function createWorkerManager(options: WorkerManagerOptions) {
         child.send({
             type: 'start',
             config: {
-                code: account.code,
+                code: sessionId ? undefined : account.code,
+                accountId: String(account.id), accountKey: accountSessionKey(account), sessionId,
                 platform: account.platform,
                 systemTimeZone: initialConfigSnapshot.systemTimeZone,
                 systemServerUrl: initialConfigSnapshot.systemServerUrl,
@@ -190,6 +215,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
         });
 
         child.on('exit', (code: number, signal: string) => {
+            tracker?.unregister(child.pid);
             const current = workers[account.id];
             if (!current || current.process !== child) return;
             const displayName = current.name || account.name;
@@ -238,7 +264,41 @@ function createWorkerManager(options: WorkerManagerOptions) {
         });
     }
 
-    function restartWorker(account: any): void {
+    // 先停止本实例的业务工作进程。只有面板显式停止账号才关闭游戏连接。
+    function endWorker(worker: any, type: 'stop' | 'detach'): Promise<void> {
+        worker.stopping = true;
+        const child = worker.process;
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => { child.kill(); }, 2500);
+            const onExit = () => { clearTimeout(timer); resolve(); };
+            child.once('exit', onExit);
+            if (child.exitCode != null || child.signalCode) { onExit(); return; }
+            try { child.send({ type }); }
+            catch (err) { if (child.connected !== false) { clearTimeout(timer); child.off('exit', onExit); reject(err); } }
+        });
+    }
+
+    async function startAccountWorker(account: any) {
+        if (!managed || workers[account.id]) return startWorker(account);
+        const session = findAccountSession(await listHostedSessions(), account);
+        return startWorker(account, session?.sessionId);
+    }
+
+    async function stopAccountWorker(account: any) {
+        if (!managed) { stopWorker(account.id); return; }
+        const worker = workers[account.id];
+        const key = worker?.accountKey || accountSessionKey(account);
+        if (worker) await endWorker(worker, 'stop');
+        await stopHostedAccount(String(account.id), key);
+    }
+
+    async function detachAllWorkers() {
+        shuttingDown = true;
+        await Promise.all(Object.values(workers).map(worker => endWorker(worker, 'detach')));
+    }
+
+    function restartWorker(account: any): void | Promise<void> {
+        if (managed && account) return stopAccountWorker(account).then(() => { startWorker(account); });
         if (!account) return;
         const accountId = account.id;
         const worker = workers[accountId];
@@ -415,6 +475,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
             });
             addAccountLog('kickout_stop', `账号 ${worker.name} 被踢下线，已自动停止`, accountId, worker.name, { reason, reasonCode, diagnostics });
             stopWorker(accountId);
+            notifyOffline(accountId, worker.name, `kickout:${reason}`);
         } else if (msg.type === 'account_disconnected') {
             if (worker.terminalHandled) return;
             worker.terminalHandled = true;
@@ -481,6 +542,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 { source, disconnectCode: code, reason, phase, connectionId: Number(msg.connectionId) || 0, diagnostics: msg.diagnostics || null },
             );
             stopWorker(accountId);
+            notifyOffline(accountId, worker.name, `disconnect:${source}:${phase}:${code}`);
         } else if (msg.type === 'api_response') {
             const { id, result, error } = msg;
             managerScheduler.clear(`api_timeout_${accountId}_${id}`);
@@ -538,12 +600,9 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 friendCount: saved.length,
             });
         } else if (msg.type === 'push_notify') {
-            const title = String(msg.title || '').trim();
-            const content = String(msg.content || '').trim();
-            if (!title || !content || typeof sendConfiguredPush !== 'function') return;
+            if (!Array.isArray(msg.candidates) || typeof sendConfiguredPush !== 'function') return;
             Promise.resolve(sendConfiguredPush({
-                title,
-                content,
+                candidates: msg.candidates,
                 accountId,
                 accountName: worker.name,
             })).catch((e: any) => {
@@ -588,7 +647,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
         startWorker,
         stopWorker,
         restartWorker,
-        callWorkerApi,
+        callWorkerApi, startAccountWorker, stopAccountWorker, detachAllWorkers,
     };
 }
 

@@ -3,12 +3,17 @@ const { fork } = require('node:child_process');
 const path = require('node:path');
 const { Worker } = require('node:worker_threads');
 const store = require('../models/store');
-const { updateRuntimeConfig, getRuntimeConfig, getDefaultSystemConfig } = require('../config/config');
+const { updateRuntimeConfig } = require('../config/config');
 const { sendPushooMessage } = require('../services/push');
 const { createDataProvider } = require('./data-provider');
 const { createReloginReminderService } = require('./relogin-reminder');
+const { createQqBotPushService } = require('../services/qq-bot-push');
 const { createRuntimeState } = require('./runtime-state');
 const { createWorkerManager } = require('./worker-manager');
+const { startWxKeepAlive, stopWxKeepAlive, applyWxKeepAliveConfig, notifyAccountOffline, cancelPendingRelogin } = require('../services/wx-keepalive');
+const { recordAutoRefreshSuccess, recordAutoRefreshFailure } = require('../services/preflight-stats');
+
+const { listHostedSessions, findAccountSession } = require('../session/ipc');
 
 const OPERATION_KEYS = ['harvest', 'farming', 'fertilize', 'plant', 'steal', 'helpFarming', 'taskClaim', 'sell', 'upgrade'];
 
@@ -66,7 +71,37 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         sendConfiguredPush,
     } = reloginReminder;
 
-    const { startWorker, stopWorker, restartWorker, callWorkerApi } = createWorkerManager({
+    // 保活回调要在 workerManager 之后才能拿到 restartWorker，这里用一层间接引用避免循环依赖。
+    const wxKeepAliveBridge: { notify?: (accountId: string, accountName: string, reason: string) => void } = {};
+
+    // QQ 机器人单聊推送（重要日志）：独立于 pushoo 渠道，掉线提醒与事件动态都走这里
+    const qqBotPush = createQqBotPushService({
+        store,
+        log,
+        // 扫码重新登录后：用新 code 更新账号并重启上线。
+        // dataProvider 在下方才创建，这里靠闭包延迟引用。
+        getAccount: (accountId: string) => {
+            const accounts = store.getAccounts();
+            return (accounts.accounts || []).find((a: any) => String(a.id) === String(accountId)) || null;
+        },
+        reloginAccount: async (accountId: string, patch: any) => {
+            try {
+                store.addOrUpdateAccount({ id: String(accountId), ...(patch || {}) });
+                return !!(dataProvider && await dataProvider.restartAccount(accountId));
+            } catch (e: any) {
+                log('QQ机器人', `扫码后更新账号失败: ${e.message}`);
+                return false;
+            }
+        },
+    });
+
+    // 下线提醒同时下发给 pushoo 渠道与 QQ 机器人
+    function triggerOfflineReminderWithQqBot(payload: any): void {
+        triggerOfflineReminder(payload);
+        try { qqBotPush.sendOfflineNotification(payload); } catch {}
+    }
+
+    const { startWorker, stopWorker, restartWorker, callWorkerApi, startAccountWorker, stopAccountWorker, detachAllWorkers } = createWorkerManager({
         fork,
         WorkerThread: Worker,
         runtimeMode,
@@ -80,7 +115,7 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         normalizeStatusForPanel,
         buildConfigSnapshotForAccount,
         getOfflineAutoDeleteMs,
-        triggerOfflineReminder,
+        triggerOfflineReminder: triggerOfflineReminderWithQqBot,
         sendConfiguredPush,
         addOrUpdateAccount: store.addOrUpdateAccount,
         deleteAccount: store.deleteAccount,
@@ -91,8 +126,36 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         onWorkerLog: (entry: any, accountId: string, accountName?: string) => {
             runtimeEvents.emit('worker_log', { entry, accountId, accountName });
             if (onLog) onLog(entry, accountId, accountName);
+            try { qqBotPush.enqueueLog(entry, accountName, accountId); } catch {}
+        },
+        onAccountOffline: (accountId: string, accountName: string, reason: string) => {
+            if (typeof wxKeepAliveBridge.notify === 'function') wxKeepAliveBridge.notify(accountId, accountName, reason);
         },
     });
+
+    wxKeepAliveBridge.notify = (accountId: string, _accountName: string, reason: string) => {
+        notifyAccountOffline(accountId, reason);
+    };
+
+    function startAccountKeepAlive(): void {
+        startWxKeepAlive({
+            restartWorker: (account: any) => restartWorker(account),
+            isAccountRunning: (accountId: string) => !!workers[String(accountId)],
+            log,
+            addAccountLog,
+            // 自动续期账本：只记到期前预防 / 掉线重登，供账号卡片展示无人值守结果。
+            recordPreflightResult: (accountId: string, ok: boolean, at: number) => {
+                if (ok) recordAutoRefreshSuccess(accountId, at);
+                else recordAutoRefreshFailure(accountId, at);
+            },
+        });
+    }
+
+    /** 系统配置里改了「掉线重登」后，把新策略读回来并写进系统日志。 */
+    function applyAccountKeepAliveConfig(): void {
+        applyWxKeepAliveConfig();
+    }
+
     const dataProvider = createDataProvider({
         workers,
         globalLogs: GLOBAL_LOGS,
@@ -108,9 +171,11 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         broadcastConfigToWorkers,
         buildConfigSnapshotForAccount,
         broadcastGameConfigReload,
-        startWorker,
-        stopWorker,
+        startWorker: startAccountWorker,
+        stopWorker: stopAccountWorker,
         restartWorker,
+        // 手动停止 / 启动 / 重启要先撤掉「等待重登」，否则定时器到点会把账号拉回来。
+        cancelPendingRelogin,
     });
 
     runtimeEvents.on('log', (entry: any) => {
@@ -167,15 +232,27 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
             startAdminServer(dataProvider);
         }
 
-        if (shouldAutoStartAccounts) {
+        try { qqBotPush.start(); } catch {}
+
+        if (processRef.env.FARM_SESSION_SOCKET) {
+            const sessions = await listHostedSessions();
+            for (const account of store.getAccounts().accounts) {
+                const session = findAccountSession(sessions, account);
+                if (session || shouldAutoStartAccounts) startWorker(account, session?.sessionId);
+            }
+        } else if (shouldAutoStartAccounts) {
             startAllAccounts();
         }
+
+        startAccountKeepAlive();
     }
 
     function stopAllAccounts(): void {
+        stopWxKeepAlive();
         for (const accountId of Object.keys(workers)) {
             stopWorker(accountId);
         }
+        try { qqBotPush.stop(); } catch {}
     }
 
     return {
@@ -183,9 +260,13 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         runtimeEvents,
         workers,
         dataProvider,
+        qqBotPush,
         start,
         startAllAccounts,
         stopAllAccounts,
+        startAccountKeepAlive,
+        applyAccountKeepAliveConfig,
+        detachAllWorkers,
         broadcastConfigToWorkers,
         broadcastGameConfigReload,
         startWorker,

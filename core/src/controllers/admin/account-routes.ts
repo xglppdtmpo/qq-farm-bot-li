@@ -1,5 +1,7 @@
 import type { Application, Request, Response } from 'express';
+import type { OfflineReminderChannel } from '../../types/config';
 import type { AdminContext } from './context';
+import { normalizePushChannel, readPushChannels, singlePushChannel } from '../../config/push-channels';
 export {};
 
 /**
@@ -7,6 +9,7 @@ export {};
  */
 
 const store = require('../../models/store');
+const { pushChannelError, sendPushChannels } = require('../../services/push');
 const { addOrUpdateAccount, deleteAccount } = store;
 const { findAccountByRef } = require('../../services/account-resolver');
 const { updateRuntimeConfig, getRuntimeConfig, getDefaultSystemConfig, getDevicePresets, getTimeZoneOptions } = require('../../config/config');
@@ -23,22 +26,190 @@ const {
 } = require('./middleware');
 const userStore = require('../../models/user-store');
 
+/** 账号列表对外投影：只下发「能否免扫码续期」的判定结果与续期账本，不下发凭证明文。 */
+function toPublicAccountsPayload(data: any, canPreflight: (a: any) => boolean, stats: Record<string, any>, canRecover: (a: any) => boolean): any {
+    const PRIVATE_CREDENTIAL_KEYS = ['refreshtoken', 'accesstoken', 'loginBuffer'];
+    const emptyPublicStats = () => ({ date: '', lastSuccessAt: 0, lastFailureAt: 0, successesToday: 0, failuresToday: 0 });
+    const accounts = Array.isArray(data && data.accounts) ? data.accounts : [];
+    return {
+        ...(data || {}),
+        accounts: accounts.map((account: any) => {
+            const safe: any = { ...(account || {}) };
+            for (const key of PRIVATE_CREDENTIAL_KEYS) delete safe[key];
+            safe.wxPreflightSupported = typeof canPreflight === 'function' ? !!canPreflight(account) : false;
+            // QQ 账号不走微信续期机制，不下发这个字段，避免面板误渲染。
+            if (String(safe.platform || '') === 'wx') {
+                // 「能不能滚 token」和「掉线后能不能免扫码自愈」不是同一件事：只有
+                // loginBuffer 的账号滚不了 token（wxPreflightSupported=false），但换 Code
+                // 完全没问题，掉线重登照样会成功并写进自动续期账本。两个标记分开下发，
+                // 面板才不会把「有账本但滚不了 token」的账号整段隐藏。
+                safe.wxCanRecover = typeof canRecover === 'function' ? !!canRecover(account) : false;
+                const recorded = stats && stats[String(safe.id ?? '')];
+                safe.wxPreflightStats = recorded && typeof recorded === 'object'
+                    ? { ...emptyPublicStats(), ...recorded }
+                    : emptyPublicStats();
+            }
+            return safe;
+        }),
+    };
+}
+
+/** 账号 Code 自动监听：聚合微信凭证到期与 QQ 掉线日志，给出每账号的补 Code 状态。 */
+function buildProviderCodeHealth(ctx: AdminContext): any {
+    const { buildCodeHealthSnapshot } = require('../../services/code-watch');
+    const accounts = ctx.provider.getAccounts().accounts || [];
+    const rawLogs = ctx.provider.getAccountLogs ? ctx.provider.getAccountLogs(200) : [];
+    return buildCodeHealthSnapshot(accounts, {
+        accountLogs: Array.isArray(rawLogs) ? rawLogs : [],
+        isAccountRunning: (id: string) => !!(ctx.provider.isAccountRunning && ctx.provider.isAccountRunning(id)),
+    });
+}
+
 function mountAccountRoutes(app: Application, ctx: AdminContext): void {
 
     // API: 账号管理（普通用户只能看到自己的账号）
     app.get('/api/accounts', (req: Request, res: Response) => {
         try {
             const currentUser = (req as any).currentUser;
-            const data = ctx.provider.getAccounts();
-            if (currentUser && currentUser.role !== 'admin') {
-                const owned = (data.accounts || []).filter((a: any) => String(a.username || '') === currentUser.username);
-                return res.json({ ok: true, data: { ...data, accounts: owned } });
-            }
-            res.json({ ok: true, data });
+            const rawData = ctx.provider.getAccounts();
+            // 多用户隔离：普通用户只能看到自己的账号
+            const data = (currentUser && currentUser.role !== 'admin')
+                ? { ...rawData, accounts: (rawData.accounts || []).filter((a: any) => String(a.username || '') === currentUser.username) }
+                : rawData;
+            // 只把「能不能免扫码恢复」的判定结果发给浏览器，不下发长效凭证明文。
+            // 两个口径都要发：wxPreflightSupported = 能滚 token（wxid + refreshtoken），
+            // wxCanRecover = 掉线后能免扫码换 Code（再加上只有 loginBuffer 的情况），
+            // 后者与 wx-keepalive 的 canRecoverAccount 完全同一个函数。
+            // 同时附带自动续期账本快照（仅时间戳与次数），供卡片显示无人值守结果。
+            const { hasWxCredential } = require('../../services/wx-credential');
+            const { canRecoverAccount } = require('../../services/wx-keepalive');
+            const { getPreflightStatsSnapshot } = require('../../services/preflight-stats');
+            res.json({
+                ok: true,
+                data: toPublicAccountsPayload(data, hasWxCredential, getPreflightStatsSnapshot(), canRecoverAccount),
+            });
         } catch (e: any) {
             handleApiError(res, e);
         }
     });
+
+    // API: Code 自动监听快照（账号管理页 10 秒轮询；路由必须在 :id 之前注册）
+    app.get('/api/accounts/code-health', (_req: Request, res: Response) => {
+        try {
+            res.json({ ok: true, data: buildProviderCodeHealth(ctx) });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    // API: 手动续期（全链路：滚 token -> 换 loginBuffer -> 换游戏 Code）
+    app.post('/api/accounts/:id/renew', async (req: Request, res: Response) => {
+        try {
+            const { refreshAndMaybeRestart } = require('../../services/wx-keepalive');
+            const accountId = resolveAccId(ctx, req.params.id) || String(req.params.id || '');
+            const ok = await refreshAndMaybeRestart(accountId, 'manual');
+            res.json({ ok, data: { accountId, renewed: !!ok } });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    // API: 刷新 Code（只换 Code，不滚 token 不重启连接）
+    app.post('/api/accounts/:id/refresh-code', async (req: Request, res: Response) => {
+        try {
+            const { ensureFreshGameCode } = require('../../services/wx-credential');
+            const accountId = resolveAccId(ctx, req.params.id) || String(req.params.id || '');
+            const result = await ensureFreshGameCode(accountId);
+            res.json({ ok: !!result, data: result });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    // API: 自动补 Code（微信免扫码换码 / QQ 尽力重签），失败则引导重新扫码或手填 Code
+    app.post('/api/accounts/:id/auto-fix-code', async (req: Request, res: Response) => {
+        try {
+            const { autoFixAccountCode } = require('../../services/code-watch');
+            const { ensureFreshGameCode } = require('../../services/wx-credential');
+            const { tryRefreshQqGameCode } = require('../../services/qq-credential');
+            const accountId = resolveAccId(ctx, req.params.id) || String(req.params.id || '');
+            const accounts = ctx.provider.getAccounts().accounts || [];
+            const health = buildProviderCodeHealth(ctx);
+            const target = (health.items || []).find((entry: any) => String(entry.accountId) === accountId);
+            const result = await autoFixAccountCode(accountId, {
+                getAccount: (id: string) => accounts.find((account: any) => String(account.id) === id) || null,
+                latestLogAction: String(target && target.latestLogAction || ''),
+                ensureFreshGameCode,
+                tryRefreshQqGameCode,
+                isAccountRunning: (id: string) => !!(ctx.provider.isAccountRunning && ctx.provider.isAccountRunning(id)),
+                restartAccount: (id: string) => ctx.provider.restartAccount(id),
+                addAccountLog: (...args: any[]) => {
+                    if (ctx.provider.addAccountLog) ctx.provider.addAccountLog(...args);
+                },
+            });
+            res.json({ ok: result.ok, ...(result.ok ? {} : { error: result.error }), data: result });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    // API: 续期微信授权（批量）。返回每个账号的结果，前端据此提示成功/失败数量。
+    // 与启动前换码一致：优先用长效 loginBuffer 直接换 Code，只有失效时才滚动
+    // refreshtoken，避免每次点按钮都消耗一次性滚动凭证导致失败。
+    async function refreshWxCredentials(req: Request, res: Response): Promise<any> {
+        try {
+            const { hasRenewableCredential, ensureFreshGameCode } = require('../../services/wx-credential');
+            const accounts = (ctx.provider.getAccounts().accounts || []);
+            const wxAccounts = accounts.filter((account: any) => String(account.platform || '') === 'wx');
+            const targetAccounts = wxAccounts.filter((account: any) => hasRenewableCredential(account));
+            if (targetAccounts.length === 0) {
+                return res.json({
+                    ok: false,
+                    error: wxAccounts.length === 0 ? '当前没有微信账号' : '没有可续期的微信账号，请重新扫码登录',
+                    data: { total: 0, success: 0, failed: 0, skipped: wxAccounts.length },
+                });
+            }
+
+            const results: any[] = [];
+            for (const account of targetAccounts) {
+                const result = await ensureFreshGameCode(account.id);
+                results.push({
+                    accountId: String(account.id),
+                    name: result.accountName,
+                    ok: result.ok,
+                    error: result.ok ? '' : (result.error || '续期失败'),
+                });
+            }
+
+            const success = results.filter(item => item.ok).length;
+            const failed = results.length - success;
+            if (ctx.provider.addAccountLog) {
+                const detail = results.map(item => `${item.name}${item.ok ? '✓' : '✗'}`).join('、');
+                ctx.provider.addAccountLog(
+                    failed === 0 ? 'refresh_wx_credentials' : 'refresh_wx_credentials_failed',
+                    `续期微信授权：成功 ${success} 个，失败 ${failed} 个（${detail}）`,
+                    '',
+                    '',
+                );
+            }
+            res.json({
+                ok: failed === 0,
+                ...(failed > 0 ? { error: `${failed} 个账号续期失败` } : {}),
+                data: {
+                    total: results.length,
+                    success,
+                    failed,
+                    skipped: wxAccounts.length - targetAccounts.length,
+                    results,
+                },
+            });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    }
+
+    app.post('/api/accounts/refresh-wx-credentials', refreshWxCredentials);
+    app.post('/api/accounts/refresh-wx-codes', refreshWxCredentials);
 
     // API: 更新账号备注（兼容旧接口）
     app.post('/api/account/remark', (req: Request, res: Response) => {
@@ -70,7 +241,7 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
         }
     });
 
-    app.post('/api/accounts', (req: Request, res: Response) => {
+    app.post('/api/accounts', async (req: Request, res: Response) => {
         try {
             const rawBody = (req.body && typeof req.body === 'object') ? req.body : {};
             const requestedName = typeof rawBody.name === 'string' ? rawBody.name.trim() : '';
@@ -144,13 +315,13 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
             // 如果是新增，自动启动
             if (!isUpdate) {
                 const newAcc = data.accounts.at(-1);
-                if (newAcc) ctx.provider.startAccount(newAcc.id);
+                if (newAcc) await ctx.provider.startAccount(newAcc.id);
             } else if (isRemarkRelogin) {
                 // Adding with an existing remark is a relogin operation, including for stopped accounts.
-                ctx.provider.restartAccount(payload.id);
+                await ctx.provider.restartAccount(payload.id);
             } else if (wasRunning && !onlyRemarkChanged) {
                 // 如果是更新，且之前在运行，且不是仅修改备注，则重启
-                ctx.provider.restartAccount(payload.id);
+                await ctx.provider.restartAccount(payload.id);
             }
             res.json({ ok: true, data });
         } catch (e: any) {
@@ -158,7 +329,7 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
         }
     });
 
-    app.delete('/api/accounts/:id', (req: Request, res: Response) => {
+    app.delete('/api/accounts/:id', async (req: Request, res: Response) => {
         try {
             const resolvedId = resolveAccId(ctx, req.params.id) || String(req.params.id || '');
 
@@ -168,7 +339,13 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
 
             const before = ctx.provider.getAccounts();
             const target = findAccountByRef(before.accounts || [], req.params.id);
-            ctx.provider.stopAccount(resolvedId);
+            // 账号要被删掉，任何一条「等待重登」的定时器都必须先撤掉，
+            // 否则到点它会用一个已经不存在的账号去换 Code 并把进程拉起来。
+            try {
+                const { cancelPendingRelogin } = require('../../services/wx-keepalive');
+                cancelPendingRelogin(resolvedId);
+            } catch { /* 保活模块不可用时不影响删除 */ }
+            await ctx.provider.stopAccount(resolvedId);
             const data = deleteAccount(resolvedId);
             if (ctx.provider.addAccountLog) {
                 ctx.provider.addAccountLog('delete', `删除账号: ${(target && target.name) || req.params.id}`, resolvedId, target ? target.name : '');
@@ -325,81 +502,87 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
         }
     });
 
-    // API: 保存下线提醒配置
-    app.post('/api/settings/offline-reminder', async (req: Request, res: Response) => {
+    function channelListError(entries: unknown): string {
+        if (!Array.isArray(entries)) return '推送渠道列表格式无效';
+        const seen = new Set<string>();
+        for (const raw of entries) {
+            if (!raw || typeof raw !== 'object' || typeof raw.enabled !== 'boolean') return '推送渠道配置格式无效';
+            const entry = normalizePushChannel(raw);
+            if (seen.has(entry.channel)) return '推送渠道重复';
+            seen.add(entry.channel);
+            const error = pushChannelError(entry, entry.enabled);
+            if (error) return error;
+        }
+        return '';
+    }
+
+    app.post('/api/settings/offline-reminder', (req: Request, res: Response) => {
         try {
-            const body = (req.body && typeof req.body === 'object') ? req.body : {};
-            const channel = String(body.channel || '').trim().toLowerCase();
-            if (channel === 'dingtalk') {
-                try {
-                    const { buildDingTalkWebhook } = require('../../services/push');
-                    buildDingTalkWebhook(body.endpoint, body.token, body.secret);
-                } catch (error: any) {
-                    return res.status(400).json({ ok: false, error: error?.message || '钉钉 Webhook 地址格式无效' });
+            const body = req.body || {};
+            if (Object.hasOwn(body, 'notificationTypes')) {
+                const types = body.notificationTypes;
+                if (!types || typeof types !== 'object' || Array.isArray(types) || Object.values(types).some(value => typeof value !== 'boolean')) {
+                    return res.status(400).json({ ok: false, error: '通知类型的开关值无效' });
                 }
             }
-            const data = store.setOfflineReminder ? store.setOfflineReminder(body) : {};
-            res.json({ ok: true, data: data || {} });
+            let error = '';
+            if (Object.hasOwn(body, 'channels')) {
+                error = channelListError(body.channels);
+            } else if (Object.hasOwn(body, 'enabled')) {
+                if (typeof body.enabled !== 'boolean' || !body.channel) {
+                    error = '请指定要修改的渠道和启用状态';
+                } else {
+                    error = pushChannelError(singlePushChannel(store.getOfflineReminder(), body), body.enabled);
+                }
+            } else if (['channel', 'endpoint', 'token', 'secret'].some(key => Object.hasOwn(body, key))) {
+                const saved = store.getOfflineReminder();
+                const entry = singlePushChannel(saved, body);
+                error = pushChannelError(entry, entry.channel !== saved.channel);
+            }
+            if (error) return res.status(400).json({ ok: false, error });
+            res.json({ ok: true, data: store.setOfflineReminder(body) });
         } catch (e: any) {
             handleApiError(res, e);
         }
     });
 
-    // API: 测试下线提醒推送（不落盘）
+    // 指定渠道时只测试该渠道，草稿参数不写入配置。
     app.post('/api/settings/offline-reminder/test', async (req: Request, res: Response) => {
         try {
-            const saved = store.getOfflineReminder ? store.getOfflineReminder() : {};
-            const body = (req.body && typeof req.body === 'object') ? req.body : {};
-            const cfg = { ...(saved || {}), ...body };
-
-            const channel = String(cfg.channel || '').trim().toLowerCase();
-            const endpoint = String(cfg.endpoint || '').trim();
-            const token = String(cfg.token || '').trim();
-            const secret = String(cfg.secret || '').trim();
-            const titleBase = String(cfg.title || '账号下线提醒').trim();
-            const msgBase = String(cfg.msg || '账号下线').trim();
-
-            if (!channel) {
-                return res.status(400).json({ ok: false, error: '推送渠道不能为空' });
-            }
-            if (channel === 'webhook' && !endpoint) {
-                return res.status(400).json({ ok: false, error: 'Webhook 渠道需要填写接口地址' });
-            }
-            if (channel === 'dingtalk' && !endpoint && !token) {
-                return res.status(400).json({ ok: false, error: '钉钉渠道需要填写 Webhook 地址' });
-            }
-            if (channel !== 'webhook' && channel !== 'dingtalk' && !token) {
-                return res.status(400).json({ ok: false, error: '当前推送渠道需要填写 Token' });
+            const body = req.body || {};
+            const saved = store.getOfflineReminder();
+            const single = ['channel', 'endpoint', 'token', 'secret'].some(key => Object.hasOwn(body, key));
+            let targets: OfflineReminderChannel[];
+            if (single) {
+                const entry = singlePushChannel(saved, body);
+                const error = pushChannelError(entry, true);
+                if (error) return res.status(400).json({ ok: false, error });
+                targets = [entry];
+            } else {
+                if (Object.hasOwn(body, 'channels')) {
+                    const error = channelListError(body.channels);
+                    if (error) return res.status(400).json({ ok: false, error });
+                }
+                targets = readPushChannels(body.channels ? body : saved).filter(entry => entry.enabled);
+                if (!targets.length) return res.status(400).json({ ok: false, error: '请先配置并启用推送渠道' });
             }
 
-            const now = new Date();
-            const ts = now.toISOString().replace('T', ' ').slice(0, 19);
-            const { sendPushooMessage } = require('../../services/push');
-            const ret = await sendPushooMessage({
-                channel,
-                endpoint,
-                token,
-                secret,
-                title: `${titleBase}（测试）`,
-                content: `${msgBase}\n\n这是一条下线提醒测试消息。\n时间: ${ts}`,
-            });
-
-            if (!ret) {
-                return res.status(400).json({ ok: false, error: '推送失败：无返回结果' });
+            const title = String(body.title ?? saved.title ?? '').trim() || '账号下线提醒';
+            const msg = String(body.msg ?? saved.msg ?? '').trim() || '账号下线';
+            const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
+            const results = await sendPushChannels(targets, { title: `${title}（测试）`, content: `${msg}\n\n这是一条通知测试消息。\n时间: ${ts}` });
+            if (single) {
+                const [result] = results;
+                return result.ok
+                    ? res.json({ ok: true, data: result, message: result.msg })
+                    : res.status(400).json({ ok: false, error: result.msg, data: result });
             }
-
-            const isSuccess = ret.ok ||
-                ret.code === 'ok' ||
-                ret.code === '0' ||
-                String(ret.msg || '').includes('成功') ||
-                String(ret.raw?.status || '').toLowerCase() === 'success';
-
-            if (!isSuccess && ret.msg && !String(ret.msg).includes('成功')) {
-                return res.status(400).json({ ok: false, error: ret.msg || '推送失败', data: ret });
-            }
-            return res.json({ ok: true, data: ret, message: ret.msg || '推送成功' });
+            const data = results.map(({ channel, ok, msg }) => ({ channel, ok, msg }));
+            const sent = data.filter(result => result.ok).length;
+            if (!sent) return res.status(400).json({ ok: false, error: data.map(r => `${r.channel}: ${r.msg}`).join('；'), data });
+            return res.json({ ok: true, message: `测试完成，${sent}/${data.length} 个渠道成功`, data });
         } catch (e: any) {
-            return handleApiError(res, e);
+            handleApiError(res, e);
         }
     });
 
@@ -431,12 +614,112 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
             const autoAcceptHarvestStealHarvest = id && (typeof store.getAutoAcceptHarvestStealHarvest === 'function') ? store.getAutoAcceptHarvestStealHarvest(id) : 8;
             const autoAcceptHarvestStealSteal = id && (typeof store.getAutoAcceptHarvestStealSteal === 'function') ? store.getAutoAcceptHarvestStealSteal(id) : 1;
             const ui = store.getUI();
-            const offlineReminder = store.getOfflineReminder
-                ? store.getOfflineReminder()
-                : { channel: 'webhook', endpoint: '', token: '', secret: '', title: '账号下线提醒', msg: '账号下线', offlineDeleteSec: 0 };
+            const offlineReminder = store.getOfflineReminder();
             res.json({ ok: true, data: { intervals, strategy, preferredSeed, friendQuietHours, automation, stealDelaySeconds, plantOrderRandom, plantDelaySeconds, fertilizerBuyOrganicCount, fertilizerBuyOrganicThresholdHours, fertilizerBuyNormalCount, fertilizerBuyNormalThresholdHours, fertilizerBuyCheckIntervalMinutes, bagSeedPriority, bagSeedMultiLandReservationEnabled, bagSeedLandTypes, bagSeedFallbackStrategy, autoAcceptFriendMinLevel, autoAcceptRequireOwnLevel, autoAcceptHarvestStealEnabled, autoAcceptHarvestStealHarvest, autoAcceptHarvestStealSteal, ui, offlineReminder } });
         } catch (e: any) {
             handleApiError(res, e);
+        }
+    });
+
+    // ===== QQ 机器人单聊推送（重要日志） =====
+    app.get('/api/settings/qq-bot-push', async (_req: Request, res: Response) => {
+        try {
+            const svc = require('../../services/qq-bot-push').getActiveQqBotPush();
+            const saved = store.getQqBotPush ? store.getQqBotPush() : {};
+            const config = svc ? svc.getConfig() : saved;
+            const status = svc ? svc.getStatus() : {};
+            res.json({ ok: true, data: { config, status } });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    app.post('/api/settings/qq-bot-push', async (req: Request, res: Response) => {
+        try {
+            const svc = require('../../services/qq-bot-push').getActiveQqBotPush();
+            const body = (req.body && typeof req.body === 'object') ? req.body : {};
+            const config = svc ? svc.setConfig(body) : (store.setQqBotPush ? store.setQqBotPush(body) : body);
+            const status = svc ? svc.getStatus() : {};
+            res.json({ ok: true, data: { config, status } });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    app.post('/api/settings/qq-bot-push/test', async (_req: Request, res: Response) => {
+        try {
+            const svc = require('../../services/qq-bot-push').getActiveQqBotPush();
+            if (!svc) return res.status(500).json({ ok: false, error: '推送服务未初始化' });
+            const result = await svc.testSend();
+            res.json({ ok: true, data: result, message: '测试消息已发送' });
+        } catch (e: any) {
+            return res.status(400).json({ ok: false, error: e?.message || '测试发送失败' });
+        }
+    });
+
+    app.post('/api/settings/qq-bot-push/capture', async (_req: Request, res: Response) => {
+        try {
+            const svc = require('../../services/qq-bot-push').getActiveQqBotPush();
+            if (!svc) return res.status(500).json({ ok: false, error: '推送服务未初始化' });
+            svc.startCapture();
+            res.json({ ok: true, message: '已开始监听网关，请用 QQ 给机器人发一条消息' });
+        } catch (e: any) {
+            return res.status(400).json({ ok: false, error: e?.message || '启动捕获失败' });
+        }
+    });
+
+    app.get('/api/settings/qq-bot-push/users', async (_req: Request, res: Response) => {
+        try {
+            const svc = require('../../services/qq-bot-push').getActiveQqBotPush();
+            const users = svc ? svc.getUsers() : [];
+            res.json({ ok: true, data: { users, currentOpenid: svc ? svc.getConfig().openid : '' } });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    app.post('/api/settings/qq-bot-push/select-user', async (req: Request, res: Response) => {
+        try {
+            const svc = require('../../services/qq-bot-push').getActiveQqBotPush();
+            if (!svc) return res.status(500).json({ ok: false, error: '推送服务未初始化' });
+            const config = svc.selectUser(String((req.body || {}).openid || ''));
+            res.json({ ok: true, data: { config } });
+        } catch (e: any) {
+            return res.status(400).json({ ok: false, error: e?.message || '选择用户失败' });
+        }
+    });
+
+    app.get('/api/settings/qq-bot-push/details', async (_req: Request, res: Response) => {
+        try {
+            const svc = require('../../services/qq-bot-push').getActiveQqBotPush();
+            const details = svc && typeof svc.getDetails === 'function' ? svc.getDetails() : { records: [], queue: [], media: [] };
+            res.json({ ok: true, data: details });
+        } catch (e: any) {
+            handleApiError(res, e);
+        }
+    });
+
+    app.post('/api/settings/qq-bot-push/delete-records', async (req: Request, res: Response) => {
+        try {
+            const svc = require('../../services/qq-bot-push').getActiveQqBotPush();
+            if (!svc || typeof svc.deleteRecordsByDate !== 'function') {
+                return res.status(500).json({ ok: false, error: '推送服务未初始化' });
+            }
+            const removed = svc.deleteRecordsByDate(String((req.body || {}).dateKey || ''));
+            res.json({ ok: true, data: { removed, details: svc.getDetails() } });
+        } catch (e: any) {
+            return res.status(400).json({ ok: false, error: e?.message || '删除记录失败' });
+        }
+    });
+
+    app.post('/api/settings/qq-bot-push/delete-user', async (req: Request, res: Response) => {
+        try {
+            const svc = require('../../services/qq-bot-push').getActiveQqBotPush();
+            if (!svc) return res.status(500).json({ ok: false, error: '推送服务未初始化' });
+            const result = svc.deleteUser(String((req.body || {}).openid || ''));
+            res.json({ ok: true, data: { ...result, config: svc.getConfig(), status: svc.getStatus() } });
+        } catch (e: any) {
+            return res.status(400).json({ ok: false, error: e?.message || '删除用户失败' });
         }
     });
 
@@ -516,9 +799,17 @@ function mountAccountRoutes(app: Application, ctx: AdminContext): void {
 
     app.post('/api/settings/system-config', adminRequired, (req: Request, res: Response) => {
         try {
-            const { serverUrl, clientVersion, wxClientVersion, platform, os, timeZone, deviceInfo } = req.body || {};
-            const saved = store.setSystemConfig({ serverUrl, clientVersion, wxClientVersion, platform, os, timeZone, deviceInfo });
+            const { serverUrl, clientVersion, wxClientVersion, platform, os, timeZone, deviceInfo, autoCodeRefresh, autoStartAccounts } = req.body || {};
+            const saved = store.setSystemConfig({ serverUrl, clientVersion, wxClientVersion, platform, os, timeZone, deviceInfo, autoCodeRefresh, autoStartAccounts });
             updateRuntimeConfig(saved);
+            // 掉线重登策略改了要让保活模块重新读一次配置并写进系统日志；
+            // ctx.provider 是 data-provider 的产物，没有这个方法，直接调保活模块。
+            if (autoCodeRefresh !== undefined) {
+                try {
+                    const { applyWxKeepAliveConfig } = require('../../services/wx-keepalive');
+                    applyWxKeepAliveConfig();
+                } catch { /* 保活模块不可用时不影响配置保存 */ }
+            }
             if (ctx.provider && typeof ctx.provider.broadcastConfig === 'function') {
                 ctx.provider.broadcastConfig('');
             }

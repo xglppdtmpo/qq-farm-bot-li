@@ -1,12 +1,14 @@
-import type { Announcement, GlobalConfig, LoginSettings, OfflineReminder, SystemConfig, UIConfig } from '../../types/config';
+import type { Announcement, GlobalConfig, LoginSettings, OfflineReminder, QqBotPushConfig, SystemConfig, UIConfig } from '../../types/config';
+import { normalizeNotificationTypes } from '../../config/notification-types';
+import { isPushChannelConfigured, readPushChannels, singlePushChannel } from '../../config/push-channels';
+import { normalizeQqBotPushConfig } from '../../config/qq-bot-push';
 export {};
 
-const { DEFAULT_CLIENT_VERSION, DEFAULT_WX_CLIENT_VERSION, DEFAULT_TIME_ZONE, normalizeTimeZone, resolveClientVersionUpdatedAt } = require('../../config/config');
+const { DEFAULT_CLIENT_VERSION, DEFAULT_WX_CLIENT_VERSION, DEFAULT_TIME_ZONE, DEFAULT_AUTO_CODE_REFRESH, normalizeAutoCodeRefresh, normalizeTimeZone, resolveClientVersionUpdatedAt } = require('../../config/config');
 
 const sharedState = require('./shared-state');
 
 const {
-    PUSHOO_CHANNELS,
     DEFAULT_OFFLINE_REMINDER,
     DEFAULT_LOGIN_SETTINGS,
     globalConfig,
@@ -21,25 +23,8 @@ function normalizeOfflineReminder(input: unknown): OfflineReminder {
     if (!Number.isFinite(offlineDeleteSec) || offlineDeleteSec < 0) {
         offlineDeleteSec = DEFAULT_OFFLINE_REMINDER.offlineDeleteSec;
     }
-    const rawChannel = (src.channel !== undefined && src.channel !== null)
-        ? String(src.channel).trim().toLowerCase()
-        : '';
-    const endpoint = (src.endpoint !== undefined && src.endpoint !== null)
-        ? String(src.endpoint).trim()
-        : DEFAULT_OFFLINE_REMINDER.endpoint;
-    const migratedChannel = rawChannel
-        || (PUSHOO_CHANNELS.has(String(endpoint || '').trim().toLowerCase())
-            ? String(endpoint || '').trim().toLowerCase()
-            : DEFAULT_OFFLINE_REMINDER.channel);
-    const channel = PUSHOO_CHANNELS.has(migratedChannel)
-        ? migratedChannel
-        : DEFAULT_OFFLINE_REMINDER.channel;
-    const token = (src.token !== undefined && src.token !== null)
-        ? String(src.token).trim()
-        : DEFAULT_OFFLINE_REMINDER.token;
-    const secret = (src.secret !== undefined && src.secret !== null)
-        ? String(src.secret).trim()
-        : DEFAULT_OFFLINE_REMINDER.secret;
+    const channels = readPushChannels(src);
+    const primary = channels.find(entry => entry.enabled);
     const title = (src.title !== undefined && src.title !== null)
         ? String(src.title).trim()
         : DEFAULT_OFFLINE_REMINDER.title;
@@ -47,10 +32,12 @@ function normalizeOfflineReminder(input: unknown): OfflineReminder {
         ? String(src.msg).trim()
         : DEFAULT_OFFLINE_REMINDER.msg;
     return {
-        channel,
-        endpoint,
-        token,
-        secret,
+        notificationTypes: normalizeNotificationTypes(src.notificationTypes),
+        channels,
+        channel: primary?.channel ?? DEFAULT_OFFLINE_REMINDER.channel,
+        endpoint: primary?.endpoint ?? '',
+        token: primary?.token ?? '',
+        secret: primary?.secret ?? '',
         title,
         msg,
         offlineDeleteSec,
@@ -83,6 +70,16 @@ function getOfflineReminder(): OfflineReminder {
     return normalizeOfflineReminder(globalConfig.offlineReminder);
 }
 
+function getQqBotPush(): QqBotPushConfig {
+    return normalizeQqBotPushConfig(globalConfig.qqBotPush);
+}
+
+function setQqBotPush(cfg: Partial<QqBotPushConfig> | undefined): QqBotPushConfig {
+    const next = normalizeQqBotPushConfig({ ...getQqBotPush(), ...(cfg || {}) });
+    saveGlobalConfig({ qqBotPush: next });
+    return getQqBotPush();
+}
+
 function normalizeLoginSettings(input: unknown): LoginSettings {
     const src: Record<string, any> = (input && typeof input === 'object') ? input as Record<string, any> : {};
     return {
@@ -110,9 +107,36 @@ function setLoginSettings(cfg: Partial<LoginSettings> | undefined): LoginSetting
     return getLoginSettings();
 }
 
-function setOfflineReminder(cfg: Partial<OfflineReminder> | undefined): OfflineReminder {
-    const current = normalizeOfflineReminder(globalConfig.offlineReminder);
-    const next = normalizeOfflineReminder({ ...current, ...(cfg || {}) });
+function setOfflineReminder(cfg: Partial<Omit<OfflineReminder, 'notificationTypes'>> & {
+    notificationTypes?: Partial<OfflineReminder['notificationTypes']>;
+    enabled?: boolean;
+} = {}): OfflineReminder {
+    const current = getOfflineReminder();
+    let channels = cfg.channels ?? current.channels;
+    if (!cfg.channels && cfg.enabled !== undefined) {
+        const selected = singlePushChannel(current, cfg);
+        const byName = new Map(current.channels.map(entry => [entry.channel, entry]));
+        if (selected.endpoint || selected.token || selected.secret) byName.set(selected.channel, selected);
+        else byName.delete(selected.channel);
+        channels = [...byName.values()];
+    } else if (!cfg.channels && ['channel', 'endpoint', 'token', 'secret'].some(key => Object.hasOwn(cfg, key))) {
+        const selected = singlePushChannel(current, cfg);
+        // 单渠道表单只替换原先选中的渠道，保留 App 另行启用的渠道。
+        const configured = isPushChannelConfigured(selected);
+        const changed = selected.channel !== current.channel || selected.endpoint !== current.endpoint
+            || selected.token !== current.token || selected.secret !== current.secret;
+        if (changed) {
+            channels = current.channels.filter(entry => entry.channel !== selected.channel);
+            if (selected.channel !== current.channel && configured) {
+                channels = channels.map(entry => entry.channel === current.channel ? { ...entry, enabled: false } : entry);
+            }
+            if (configured) channels.unshift(selected);
+        }
+    }
+    const next = normalizeOfflineReminder({
+        ...current, ...cfg, channels,
+        notificationTypes: { ...current.notificationTypes, ...cfg.notificationTypes },
+    });
     saveGlobalConfig({ offlineReminder: next });
     return getOfflineReminder();
 }
@@ -160,7 +184,15 @@ function shouldShowAnnouncement(username: string): boolean {
 }
 
 function getSystemConfig(): SystemConfig | null {
-    return globalConfig.systemConfig ? { ...globalConfig.systemConfig } : null;
+    if (!globalConfig.systemConfig) return null;
+    const config = globalConfig.systemConfig;
+    return {
+        ...config,
+        // 旧配置没有该字段时默认开启，保证升级后重启自动生效。
+        autoCodeRefresh: normalizeAutoCodeRefresh(config.autoCodeRefresh),
+        // 旧配置没有该字段时默认开启：升级前用户从没关过这个开关。
+        autoStartAccounts: config.autoStartAccounts !== false,
+    };
 }
 
 function setSystemConfig(config: Partial<SystemConfig> | undefined): SystemConfig | null {
@@ -218,6 +250,14 @@ function setSystemConfig(config: Partial<SystemConfig> | undefined): SystemConfi
         os: deviceInfo.os,
         timeZone: normalizeTimeZone(config.timeZone || current?.timeZone || DEFAULT_TIME_ZONE),
         deviceInfo,
+        // 只改账号保活时不要把其它系统设置清零：缺字段时沿用已保存的值。
+        autoCodeRefresh: normalizeAutoCodeRefresh(config.autoCodeRefresh === undefined
+            ? (current?.autoCodeRefresh || DEFAULT_AUTO_CODE_REFRESH)
+            : config.autoCodeRefresh),
+        // 同上：缺字段沿用已保存值，避免只保存保活配置时把自动登录关掉。
+        autoStartAccounts: config.autoStartAccounts === undefined
+            ? (current?.autoStartAccounts !== false)
+            : config.autoStartAccounts === true,
     };
     saveGlobalConfig({ systemConfig: next });
     return { ...globalConfig.systemConfig };
@@ -226,8 +266,9 @@ function setSystemConfig(config: Partial<SystemConfig> | undefined): SystemConfi
 // Initialize on load
 const { loadGlobalConfig } = sharedState;
 loadGlobalConfig();
-// Apply offlineReminder normalization after load
+// Apply offlineReminder / qqBotPush normalization after load
 globalConfig.offlineReminder = normalizeOfflineReminder(globalConfig.offlineReminder);
+globalConfig.qqBotPush = normalizeQqBotPushConfig(globalConfig.qqBotPush);
 globalConfig.loginSettings = normalizeLoginSettings(globalConfig.loginSettings);
 if (sharedState.systemConfigMigrated && !process.env.FARM_ACCOUNT_ID) {
     saveGlobalConfig();
@@ -246,6 +287,8 @@ module.exports = {
     setAnnouncement,
     markAnnouncementRead,
     shouldShowAnnouncement,
+    getQqBotPush,
+    setQqBotPush,
     getSystemConfig,
     setSystemConfig,
 };

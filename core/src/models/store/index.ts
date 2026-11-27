@@ -59,6 +59,8 @@ module.exports = {
     setAnnouncement: globalConfig.setAnnouncement,
     markAnnouncementRead: globalConfig.markAnnouncementRead,
     shouldShowAnnouncement: globalConfig.shouldShowAnnouncement,
+    getQqBotPush: globalConfig.getQqBotPush,
+    setQqBotPush: globalConfig.setQqBotPush,
 
     // Accounts
     getAccounts: accounts.getAccounts,
